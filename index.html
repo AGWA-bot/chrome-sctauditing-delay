@@ -81,7 +81,7 @@
         <option value="604800">Last 7 days</option>
         <option value="0">All history</option>
       </select>
-      <label class="chk" title="Logs whose Chrome state is not pending, qualified or usable"><input type="checkbox" id="inactive"> Include inactive logs</label>
+      <label class="chk" title="Logs whose Chrome state is not pending, qualified or usable, or whose expiry window has ended"><input type="checkbox" id="inactive"> Include inactive logs</label>
       <button id="all">All</button>
       <button id="none">None</button>
     </div>
@@ -305,7 +305,8 @@ async function main() {
       const div = document.createElement("div");
       div.className = "item" + (shown.has(log.i) ? "" : " off") + (log.active ? "" : " inactive");
       div.dataset.i = log.i;
-      div.title = `${log.name}\n${log.id}\nstate: ${log.state || "unknown"}`;
+      div.title = `${log.name}\n${log.id}\nstate: ${log.state || "unknown"}` +
+        (log.expires ? `\nexpiry window ends: ${log.expires}` : "");
       div.innerHTML =
         `<span class="swatch" style="background:${log.color}"></span>` +
         `<span class="nm"></span><span class="val"></span>`;

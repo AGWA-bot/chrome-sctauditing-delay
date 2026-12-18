@@ -10,7 +10,8 @@ Reads data.json + meta.json (written by scrape.sh) and produces:
 
 Log names come from Cert Spotter's ALL.json, which spells them more readably than
 Chrome does ("Google Argon 2026h2" vs "Google 'Argon2026h2' log"). Whether a log
-is active comes from its state in Chrome's own all_logs_list.json. Note that both
+is active comes from its state in Chrome's own all_logs_list.json, and from its
+temporal interval: once that has ended, the log takes no new certificates. Note that both
 files split logs across "logs" (RFC 6962) and "tiled_logs" (static-CT); reading
 only the former silently misses about half of them.
 """
@@ -28,6 +29,9 @@ STATE_URL = "https://www.gstatic.com/ct/log_list/v3/all_logs_list.json"  # Chrom
 # Chrome's CT log states. A log counts as active in these three. "readonly" does not: a
 # frozen log takes no new entries, so its delay grows without bound like a retired one's.
 # Nor do "rejected" and "retired", nor a log with no state or missing from the list.
+# Nor does a log past the end of its expiry window (temporal_interval.end_exclusive): it
+# accepts only certificates expiring inside that window, so once the window has closed it
+# takes nothing new and its delay grows without bound, whatever state Chrome still lists.
 ACTIVE_STATES = frozenset({"pending", "qualified", "usable"})
 WINDOW_DAYS = 14          # how much history index.html fetches; git holds the rest
 METRIC_PREFIX = "sct_auditing"
@@ -70,20 +74,44 @@ def each_log(listing):
                 yield log
 
 
+def log_expiry(log):
+    """The end of a log's expiry window as RFC 3339 UTC, or None if it has none."""
+    end = (log.get("temporal_interval") or {}).get("end_exclusive")
+    if not end:
+        return None
+    try:
+        return parse_ts(end).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+
+
+def is_active(state, expires, at):
+    """Active: in an active state, and `at` (aware datetime) is before the window's end."""
+    if state not in ACTIVE_STATES:
+        return False
+    return expires is None or at < parse_ts(expires)
+
+
 def get_json(url):
     with urllib.request.urlopen(url, timeout=60) as r:
         return json.load(r)
 
 
 def fetch_registry_info():
-    """id -> {name, state, active}. Falls back to the committed registry if a list is unreachable."""
+    """id -> {name, state, expires}. Falls back to the committed registry if a list is unreachable.
+
+    `active` is not decided here: it depends on the scrape time, so main() computes it.
+    """
     try:
-        names = {log["log_id"]: log.get("description") or log["log_id"][:12]
-                 for log in each_log(get_json(NAMES_URL))}
+        names, expiries = {}, {}
+        for log in each_log(get_json(NAMES_URL)):
+            names[log["log_id"]] = log.get("description") or log["log_id"][:12]
+            expiries[log["log_id"]] = log_expiry(log)
         states = {}
         for log in each_log(get_json(STATE_URL)):
             keys = list((log.get("state") or {}).keys())
             states[log["log_id"]] = keys[0] if keys else "none"
+            expiries[log["log_id"]] = log_expiry(log) or expiries.get(log["log_id"])  # Chrome's wins
     except Exception as e:                      # noqa: BLE001 - any failure falls back
         print(f"warning: could not fetch log lists ({e}); reusing known values", file=sys.stderr)
         return None
@@ -96,7 +124,7 @@ def fetch_registry_info():
         state = states.get(log_id, "absent")     # reported by Chrome's auditor, not in its list
         info[log_id] = {"name": names.get(log_id) or log_id[:12],
                         "state": state,
-                        "active": state in ACTIVE_STATES}
+                        "expires": expiries.get(log_id)}
     return info
 
 
@@ -174,7 +202,7 @@ def main():
             record = {"id": log_id,
                       "name": info.get("name") or log_id[:12],
                       "state": info.get("state", "absent"),
-                      "active": info.get("active", False)}
+                      "expires": info.get("expires")}
             registry["logs"].append(record)
             known[log_id] = record
         ingested = parse_ts(entry["ingestedUntil"])
@@ -185,7 +213,11 @@ def main():
             "ingested_until": ingested.timestamp(),
         })
 
-    active = {entry["id"]: bool(entry.get("active")) for entry in registry["logs"]}
+    # Recomputed every run, even when the lists were unreachable, so a log whose window
+    # closes while they are down still goes inactive on time.
+    for entry in registry["logs"]:
+        entry["active"] = is_active(entry.get("state", "absent"), entry.get("expires"), reference)
+    active = {entry["id"]: entry["active"] for entry in registry["logs"]}
     states = {entry["id"]: entry.get("state", "absent") for entry in registry["logs"]}
 
     with open(path("logs.json"), "w") as f:

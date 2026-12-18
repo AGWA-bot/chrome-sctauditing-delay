@@ -20,7 +20,7 @@ particular -- repost an entry whose `updated` moves, so this is the property tha
 keeps a long-running incident from being announced over and over.
 
 Only active logs are considered. A retired or readonly (frozen) log's delay grows
-without bound by design, so including them would open an incident for every one
+without bound by design, as does that of a log past its expiry window, so including them would open an incident for every one
 of them forever.
 """
 import json
